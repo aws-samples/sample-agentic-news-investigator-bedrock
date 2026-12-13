@@ -7,6 +7,7 @@ import { criptoyaQuote, criptoyaFiat } from "./criptoya.js";
 import { coinbaseSpotQuote } from "./coinbase.js";
 import { kalshiQuote, polymarketQuote, splitSide } from "./prediction.js";
 import { disabledReason, sourceEnabled } from "../sources.js";
+import { sessionClosed } from "../session.js";
 
 /**
  * The deterministic tradeability gate: the agent may propose ANY instrument,
@@ -216,6 +217,7 @@ export async function resolve(
       ageSecs: Math.max(0, Math.round((Date.now() - quote.asOfMs) / 1000)),
       indicativeOnly: fxIndicative ?? (quote.kind === "fx" && !hasBook),
       ...(fxNote ? { note: fxNote } : {}),
+      ...(sessionClosed(quote, Date.now()) ? { sessionClosed: true } : {}),
     },
   };
 }

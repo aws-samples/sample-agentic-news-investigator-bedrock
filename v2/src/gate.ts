@@ -173,7 +173,7 @@ export async function judgeLink(
     const resp = await bedrock.messages.create(
       g.body({
         model: config.triageModel,
-        max_tokens: 200,
+        max_tokens: 200 + config.triageThinkingHeadroom,
         system: JUDGE_SYSTEM,
         messages: [{ role: "user" as const, content: g.tag(JSON.stringify(question)) }],
       }),

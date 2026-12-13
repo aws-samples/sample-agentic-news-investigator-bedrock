@@ -113,6 +113,50 @@ the same file with different `--max-events` — because a per-event comparison a
 inputs is meaningless. A bare name means the `live` variant. The diff reads the `BENCH#` audit
 rows of both runs (a filtered scan of the arm's table; a few seconds).
 
+## Other models, agreement and voting
+
+The investigator runs on the Agent SDK, which runs Claude models only. To ask whether a
+different or cheaper model reaches the same decisions, a variant named
+`strands:<bedrock model id>[@effort][~tag]` runs the same system prompt, user message and tools
+on any Bedrock model through [Strands Agents](https://strandsagents.com). The tools are listed
+from and called through the same in-process MCP server, so every model sees the same names,
+descriptions and schemas.
+
+```bash
+(cd v2/strands && npm ci)     # once: the harness is its own package, so the workers' lockfile does not move
+node dist/replay.js --corpus bench/corpus/week.jsonl --name models-1 --max 30 \
+  --variants "strands:us.anthropic.claude-opus-5-5,strands:us.anthropic.claude-opus-5-5~b,strands:deepseek.v3.2"
+```
+
+- Run the control model twice (`~b`). Two runs of one model do not agree on every event, and
+  agreement between two different models means little without that baseline.
+- `strands:<the investigator's own model>` is the harness control: same model as `live`, different
+  agent loop. A gap between `live` and it is the loop, not the model.
+- Token rates live in `v2/src/strands-data.ts`; a model without rates is refused before any spend
+  (`V2_STRANDS_RATES='{"<model id>": [inputPerMTok, outputPerMTok]}'` adds one).
+- With two or more variants the run ends with `bench/consensus.ts`: pairwise agreement (same
+  trade, both hold, opposite, different instrument) and three hardcoded voting rules over the
+  panel (unanimous, majority, any two) scored against each single model. It is computed from the
+  rows the bench already produced, so it costs nothing; `--panel a,b,c` chooses who votes.
+  `npx tsx src/bench-compare.ts --benches a,b` does the same across benches.
+- `oneshot:<bedrock model id>` (prediction desks) is the no-research control: the article and the
+  matching open contracts go to the model once for a probability per contract and code sizes the
+  trade.
+- `npx tsx src/triage-models.ts` asks the same question of the triage filter: the live triage
+  prompt on several models over recorded items, first model as the baseline.
+
+## Search in the bench
+
+Live web search stays off in a replay: the web knows what happened after an archived event, and
+the search tool has no as-of option. Two opt-in substitutes:
+
+- `--archive-search`: `web_search` answers from the desk's own recorded news published strictly
+  before each event (30 days of lookback). No lookahead by construction; it is not the web (no
+  reference pages, only what the pollers carried).
+- `--dated-web-search`: the live search, with every statement dropped unless it is cited and each
+  cited page states a date before the event. Safe direction, low recall: many pages state no
+  date or cannot be fetched.
+
 ## Building a corpus
 
 The repository ships **no corpus**: no dataset is distributed with it. Build one on your own

@@ -45,6 +45,8 @@ export interface TapeQuote {
   ageSecs: number;
   indicativeOnly: boolean;
   note?: string;
+  /** The venue was outside its regular session when captured (session.ts). */
+  sessionClosed?: boolean;
   /** When we observed it (ISO). */
   captured_at: string;
   news_id?: string;
@@ -116,6 +118,7 @@ export function toTapeQuote(
     ageSecs: res.meta.ageSecs,
     indicativeOnly: res.meta.indicativeOnly,
     ...(res.meta.note !== undefined ? { note: res.meta.note } : {}),
+    ...(res.meta.sessionClosed ? { sessionClosed: true } : {}),
     captured_at: ctx.capturedAt,
     ...(ctx.newsId !== undefined ? { news_id: ctx.newsId } : {}),
     origin: ctx.origin,
@@ -346,6 +349,43 @@ export async function marketsAsOf(
   }
   scored.sort((a, b) => b.score - a.score || (a.captured_at < b.captured_at ? 1 : -1));
   return scored.slice(0, limit).map((s) => s.hit);
+}
+
+/**
+ * Bench input without the shared replay rule (replay.ts --from-tape): the news items the workers
+ * recorded at ingest (EVENT#<id> / SNAP) whose published_at falls in [fromMs, toMs), oldest first.
+ * One row per news id, written by whichever arm triaged it last; the item is the same for all of
+ * them, so only the item is used and the bench triages it again under its own configuration.
+ * A parallel scan of the whole tape (it has no time index): about a minute, read-only.
+ */
+export async function listEventItems(fromMs: number, toMs: number, segments = 8): Promise<NewsItem[]> {
+  const byId = new Map<string, NewsItem>();
+  await Promise.all(
+    Array.from({ length: segments }, async (_, segment) => {
+      let startKey: Record<string, unknown> | undefined;
+      do {
+        const r = await ddb.send(
+          new ScanCommand({
+            TableName: config.tapeTable,
+            Segment: segment,
+            TotalSegments: segments,
+            FilterExpression: "begins_with(pk, :e)",
+            ExpressionAttributeValues: { ":e": "EVENT#" },
+            ProjectionExpression: "#i",
+            ExpressionAttributeNames: { "#i": "item" },
+            ExclusiveStartKey: startKey,
+          }),
+        );
+        for (const row of r.Items ?? []) {
+          const item = row.item as NewsItem | undefined;
+          const at = Date.parse(String(item?.published_at ?? ""));
+          if (item?.id && Number.isFinite(at) && at >= fromMs && at < toMs) byId.set(item.id, item);
+        }
+        startKey = r.LastEvaluatedKey;
+      } while (startKey);
+    }),
+  );
+  return [...byId.values()].sort((a, b) => String(a.published_at).localeCompare(String(b.published_at)));
 }
 
 export async function eventSnapshot(

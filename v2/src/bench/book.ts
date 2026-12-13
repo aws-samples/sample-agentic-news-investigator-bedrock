@@ -16,6 +16,7 @@ import {
   SHORTABLE_KINDS,
 } from "../exec.js";
 import { bookUtilization, renderMandate, type WatchIdea } from "../mandate.js";
+import { withPolymarketUsFee } from "../quotes/polymarket-us.js";
 import type { Quote, TradeDecision } from "../types.js";
 
 /**
@@ -62,6 +63,17 @@ export interface SimFill {
   realizedPnl: number;
 }
 
+/** A position paid out at resolution (SimBook.settle). */
+export interface SimSettlement {
+  symbol: string;
+  qty: number;
+  avgCost: number;
+  /** USD per contract for the side held. */
+  payout: number;
+  realizedPnl: number;
+  atMs: number;
+}
+
 export type SimOutcome =
   | {
       status: "filled";
@@ -84,6 +96,7 @@ export class SimBook {
   private _realizedPnl = 0;
   private readonly _positions = new Map<string, SimPosition>();
   private readonly _fills: SimFill[] = [];
+  private readonly _settlements: SimSettlement[] = [];
 
   constructor(opts: { cash: number; nowMs: number }) {
     if (!Number.isFinite(opts.cash) || opts.cash < 0) {
@@ -123,7 +136,7 @@ export class SimBook {
     decision: TradeDecision & { action: "buy" | "sell" },
     quote: Quote,
     decisionId: string,
-    opts: { maxQuoteAgeSecs?: number } = {},
+    opts: { maxQuoteAgeSecs?: number; sessionClosed?: boolean } = {},
   ): SimOutcome {
     const side = decision.action;
     // Live quotes must be under config.maxQuoteAgeSecs. A historical bar is at
@@ -145,7 +158,15 @@ export class SimBook {
       );
     }
 
-    const calc = fillPrice(quote, side);
+    if (opts.sessionClosed) {
+      return dropped(
+        "dropped_stale_quote",
+        `${quote.symbol}: regular session is closed at book time; the last print is the close, not a market`,
+      );
+    }
+
+    // Polymarket US taker fee, folded into the price (V2_BENCH_POLYMARKET=us; other sources unchanged).
+    const calc = withPolymarketUsFee(fillPrice(quote, side), quote, side);
     if (!calc) {
       return dropped(
         "dropped_empty_book",
@@ -282,6 +303,27 @@ export class SimBook {
     };
     this._fills.push(fill);
     return { status: "filled", fill, positionBefore: oldQty };
+  }
+
+  /**
+   * A resolved contract pays out: the position is closed at `payout` per contract (0, 1, or a
+   * split), cash moves by qty × payout, and the difference to cost is realized. Not a fill — it
+   * is recorded under `settlements`. Returns null when nothing is held.
+   */
+  settle(symbol: string, payout: number): SimSettlement | null {
+    const p = this._positions.get(symbol);
+    if (!p || !Number.isFinite(payout)) return null;
+    const realizedPnl = round8(p.qty * (payout - p.avg_cost));
+    this._cash += p.qty * payout;
+    this._realizedPnl += realizedPnl;
+    this._positions.delete(symbol);
+    const s: SimSettlement = { symbol, qty: p.qty, avgCost: p.avg_cost, payout, realizedPnl, atMs: this._nowMs };
+    this._settlements.push(s);
+    return s;
+  }
+
+  get settlements(): SimSettlement[] {
+    return [...this._settlements];
   }
 
   /** Update last_seen_price for held symbols from quotes (liquidation marks: bid for longs, ask for shorts). */

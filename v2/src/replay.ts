@@ -20,10 +20,14 @@ import { config, arms } from "./config.js";
 import { ddb } from "./ledger.js";
 import { triage } from "./triage.js";
 import { enrichForTriage } from "./enrich.js";
+import { fromStoredTriage, type StoredTriage } from "./bench/stored-triage.js";
+import { contractsFor } from "./triage-contracts.js";
 import { putAudit } from "./audit.js";
 import { addSpend } from "./budget.js";
 import { resolveAsOf, historicalReturn } from "./quotes/asof.js";
 import { quoteAsOf } from "./tape.js";
+import { benchPolymarketVenue, usFeeCoefficient } from "./quotes/polymarket-us.js";
+import { settlementAsOf } from "./quotes/prediction-settlement.js";
 import { getStrategy, parseVariantList } from "./strategy.js";
 import { runVariant, type BenchEvent, type BenchRow, type VariantRun } from "./bench/run.js";
 import {
@@ -51,9 +55,14 @@ import {
   summariesFrom,
   type AuditItem,
 } from "./bench/compare.js";
+import { consensusReport, renderConsensus } from "./bench/consensus.js";
+import { archiveSearcher } from "./bench/archive-search.js";
+import { datedWebSearch } from "./bench/dated-search.js";
 import { computeYieldTable } from "./yield.js";
 import { admitForYield, categoryOf, renderYieldTable } from "./yield-data.js";
 import type { NewsItem } from "./types.js";
+import { trackRecordAsOf } from "./track-record-io.js";
+import { listEventItems } from "./tape.js";
 
 /**
  * The benchmark (LongVideoAgent's LongTVQA move, transplanted): run archived
@@ -97,7 +106,12 @@ import type { NewsItem } from "./types.js";
  *   node dist/replay.js --name bench-X --max 20 --days 7 --end-days-ago 7 \
  *     [--variants live,no-mandate] [--threshold 0.45] [--budget-usd 10] \
  *     [--seed-cash 100000] [--max-events 200] [--overwrite]
+ *     [--triage-from <bench>]   (re-use that run's triage verdicts: same events, no triage spend)
  *     [--guardrail-id <id> --guardrail-version <n>]   (required by --variants …,guardrail)
+ *     [--panel a,b,c]   (who votes in the consensus report; default: the strands: variants)
+ * Other models: --variants strands:us.anthropic.claude-opus-5-5,strands:deepseek.v3.2,… runs the
+ * same investigation on any Bedrock model through Strands (strategy.ts strandsStrategy); with
+ * two or more variants the run ends with pairwise agreement and voting rules (bench/consensus.ts).
  *   node dist/replay.js --dump bench/corpus/week.jsonl --days 7 --end-days-ago 7 [--public-domain] [--note "…"]
  *   node dist/replay.js --corpus bench/corpus/week.jsonl --name bench-X [--variants a,b] [--max 20] …
  *   node dist/replay.js --compare [--names a,b#terse]
@@ -265,7 +279,12 @@ async function triageEvent(raw: NewsItem, benchName: string, threshold: number):
   // Same pre-triage step as the worker: a filing is read by accession (immutable,
   // so no lookahead) and summarized before triage sees it.
   const item = await enrichForTriage(raw, { log: () => {} });
-  const verdict = await triage(item);
+  // As-of the event: only contracts that existed and were open then, no prices.
+  const openContracts =
+    config.triageContracts && config.universe === "prediction"
+      ? await contractsFor(item, { asOfMs: Date.parse(item.published_at) })
+      : undefined;
+  const verdict = await triage(item, [], [], undefined, openContracts);
   await putAudit(
     `${benchName}#${item.id}`,
     "bench-triage",
@@ -274,10 +293,47 @@ async function triageEvent(raw: NewsItem, benchName: string, threshold: number):
       published_at: item.published_at,
       source_family: item.source_family,
       ...verdict,
-      ...(item.enrichment ? { filing_summary: item.enrichment.summary, filing_items: item.enrichment.items } : {}),
+      ...(openContracts ? { open_contracts: openContracts.map((c) => c.symbol) } : {}),
+      ...(item.enrichment
+        ? { filing_summary: item.enrichment.summary, filing_items: item.enrichment.items, filing_tickers: item.enrichment.tickers }
+        : {}),
     },
     { pkPrefix: "BENCH#" },
   );
+  return toBenchEvent(item, verdict, threshold);
+}
+
+/** Every `bench-triage` row of an earlier run, by item id (read-only scan of BENCH# rows). */
+async function loadStoredTriage(sourceBench: string): Promise<Map<string, StoredTriage>> {
+  const prefix = `BENCH#${sourceBench}#`;
+  const out = new Map<string, StoredTriage>();
+  let key: Record<string, unknown> | undefined;
+  do {
+    const r = await ddb.send(
+      new ScanCommand({
+        TableName: config.table,
+        FilterExpression: "begins_with(pk, :p) AND #s = :t",
+        ExpressionAttributeNames: { "#s": "stage" },
+        ExpressionAttributeValues: { ":p": prefix, ":t": "bench-triage" },
+        ExclusiveStartKey: key,
+      }),
+    );
+    for (const it of r.Items ?? []) out.set(String(it.pk).slice(prefix.length), it.payload as StoredTriage);
+    key = r.LastEvaluatedKey as Record<string, unknown> | undefined;
+  } while (key);
+  return out;
+}
+
+/** An event from a stored verdict: no enrichment call, no triage call, the row copied under this bench. */
+async function storedTriageEvent(
+  raw: NewsItem,
+  row: StoredTriage,
+  sourceBench: string,
+  benchName: string,
+  threshold: number,
+): Promise<BenchEvent> {
+  const { item, verdict } = fromStoredTriage(raw, row, sourceBench);
+  await putAudit(`${benchName}#${item.id}`, "bench-triage", { ...row, triage_from: sourceBench }, { pkPrefix: "BENCH#" });
   return toBenchEvent(item, verdict, threshold);
 }
 
@@ -287,7 +343,7 @@ async function triageEvent(raw: NewsItem, benchName: string, threshold: number):
 
 interface BenchInput {
   items: NewsItem[];
-  input: "archive" | "corpus";
+  input: "archive" | "corpus" | "tape";
   start: Date;
   end: Date;
   /** Recorded on BENCHSUM; null in archive mode. */
@@ -303,6 +359,8 @@ interface BenchOptions {
   threshold: number;
   budgetUsd: number;
   seedCash: number;
+  /** Re-use this earlier bench's triage instead of triaging (--triage-from). */
+  triageFrom?: string;
 }
 
 /** Fail before any spend when a summary already exists under this name#variant (a re-run would overwrite it). */
@@ -361,8 +419,17 @@ async function runBench(inp: BenchInput, opts: BenchOptions): Promise<void> {
   );
 
   // Phase 1: triage every event once, concurrently (cheap Haiku calls); shared by all variants.
+  // With --triage-from, the earlier run's verdicts are used instead; an item it
+  // has no row for (its triage failed there) is skipped here too.
+  const stored = opts.triageFrom ? await loadStoredTriage(opts.triageFrom) : null;
+  if (stored) console.log(`[replay] --triage-from ${opts.triageFrom}: ${stored.size} stored verdicts`);
   const events = await mapLimit(items, 8, (item) =>
-    triageEvent(item, name, threshold).catch((e) => {
+    (stored
+      ? stored.has(item.id)
+        ? storedTriageEvent(item, stored.get(item.id)!, opts.triageFrom!, name, threshold)
+        : Promise.resolve(null)
+      : triageEvent(item, name, threshold)
+    ).catch((e) => {
       console.error(`[replay] triage failed for ${item.id}:`, e);
       return null;
     }),
@@ -373,6 +440,27 @@ async function runBench(inp: BenchInput, opts: BenchOptions): Promise<void> {
 
   // Phase 2: each variant walks the same events, chronologically, on its own book.
   const tape = (symbol: string, asOfMs: number) => quoteAsOf(symbol, asOfMs);
+  // --archive-search: web_search answers from the desk's own archived news strictly before each
+  // event (bench/archive-search.ts) instead of being off. 30 days of items before the window too,
+  // so the first events have something to find.
+  const archiveSearch = process.argv.includes("--archive-search")
+    ? archiveSearcher(await listEventItems(start.getTime() - 30 * 86_400_000, end.getTime()))
+    : undefined;
+  if (archiveSearch) console.log("[replay] archive search ON: web_search reads archived news before each event, never the live web");
+  // --dated-web-search: the live web, with every statement dropped unless all its cited pages are
+  // dated before the event (bench/dated-search.ts — mostly clean, low recall). With --archive-search
+  // too, the agent gets both, archive first.
+  const datedWeb = process.argv.includes("--dated-web-search");
+  if (datedWeb) console.log("[replay] date-filtered web search ON: statements kept only when every cited page predates the event");
+  const benchSearch =
+    archiveSearch || datedWeb
+      ? async (query: string, asOfMs: number, excludeId?: string): Promise<string> => {
+          const parts: string[] = [];
+          if (archiveSearch) parts.push(await archiveSearch(query, asOfMs, excludeId));
+          if (datedWeb) parts.push(await datedWebSearch(query, asOfMs).catch((e) => `date-filtered web search failed: ${String(e).slice(0, 160)}`));
+          return parts.join("\n\n");
+        }
+      : undefined;
   const runs: VariantRun[] = [];
   for (const strategy of strategies) {
     console.log(`\n[replay] === variant ${strategy.name}: ${strategy.description}`);
@@ -382,10 +470,14 @@ async function runBench(inp: BenchInput, opts: BenchOptions): Promise<void> {
       { benchName: name, seedCash, maxInvestigations, budgetUsd, windowEndMs: end.getTime() },
       {
         resolveAsOf: (s, k, ms) => resolveAsOf(s, k, ms, { tape }),
+        trackRecordAsOf,
         historicalReturn: (s, k, a, e, h) => historicalReturn(s, k, a, e, h, { tape }),
+        // Contracts that resolve inside the window pay out (config.benchSettle).
+        ...(config.benchSettle ? { settlementAsOf } : {}),
         audit: (id, stage, payload) => putAudit(id, stage, payload, { pkPrefix: "BENCH#" }),
         addSpend: (usd) => addSpend(usd, { scope: `BENCH#${name}#${strategy.name}` }),
         log: console.log,
+        ...(benchSearch ? { search: benchSearch } : {}),
       },
     );
     runs.push(run);
@@ -435,12 +527,20 @@ async function runBench(inp: BenchInput, opts: BenchOptions): Promise<void> {
       book_context: "sim-book-carried+mandate",
       seed_cash: seedCash,
       budget_usd: budgetUsd, // per variant
-      search_disabled: true, // by design: no lookahead
+      search_disabled: !benchSearch, // the unfiltered live web is always off (lookahead)
+      search: [archiveSearch ? "archive (own news strictly before each event)" : "", datedWeb ? "web, date-filtered per statement" : ""].filter(Boolean).join(" + ") || "off",
       primary_sources: true,
       // Filings are summarized from their own text before triage (enrich.ts), since 2026-09-04.
       triage_enrichment: "8k-filing-summary",
-      clock: "event-time",
+      clock: config.benchEventClock === "published" ? "event-time" : "ingest-time",
+      // Bench realism since 2026-11-23 (config.ts): when the worker had the item, a delay before
+      // orders price, a depth estimate on venue history, and payouts for resolved contracts.
+      fill_delay_secs: config.benchFillDelaySecs,
+      depth_volume_frac: config.benchDepthVolumeFrac,
+      settles_resolved: config.benchSettle,
       quotes: "as-of-event (tape, then yahoo history)",
+      // Venue A/B (quotes/polymarket-us.ts): which Polymarket the run searched and priced.
+      ...(benchPolymarketVenue() ? { polymarket_venue: benchPolymarketVenue(), ...(benchPolymarketVenue() === "us" ? { polymarket_us_fee_coef: usFeeCoefficient() } : {}) } : {}),
       scoring: "as-of entry/exit via historicalReturn",
       audit_prefix: "BENCH#",
       spend_scope: `BENCH#${name}#${run.variant}`,
@@ -493,6 +593,25 @@ async function runBench(inp: BenchInput, opts: BenchOptions): Promise<void> {
     const fmt = (row: string[]) => row.map((c, i) => c.padEnd(widths[i])).join("  ");
     console.log("  " + fmt(header));
     for (const row of table) console.log("  " + fmt(row));
+
+    // Agreement between variants and hardcoded voting rules over them (bench/consensus.ts):
+    // computed from the rows above, so it costs nothing. --panel a,b,c picks who votes.
+    const panelArg = parseVariantList(arg("panel", "")).filter((v) => runs.some((r) => r.variant === v));
+    const report = consensusReport(runs, panelArg.length >= 2 ? panelArg : undefined);
+    console.log(`\n[replay] consensus (${name}):\n${renderConsensus(report)}`);
+    await ddb.send(
+      new PutCommand({
+        TableName: config.table,
+        Item: {
+          pk: "BENCHSUM",
+          sk: `${name}#consensus`,
+          bench: name,
+          window: `${start.toISOString()}..${end.toISOString()}`,
+          ...report,
+          ran_at: new Date().toISOString(),
+        },
+      }),
+    );
   }
   console.log(`\n[replay] compare with: node dist/replay.js --compare --names ${name}`);
 }
@@ -674,20 +793,35 @@ async function main(): Promise<void> {
     console.log(`[replay] corpus ${corpusFile}: ${corpus.items.length} items, source=${corpus.header.source}, created ${corpus.header.created_at}${corpus.header.note ? `, note: ${corpus.header.note}` : ""}`);
     await runBench(
       { items, input: "corpus", start, end, corpusFile, corpusHash: hash, header: corpus.header },
-      { name, variants, maxInvestigations, threshold, budgetUsd, seedCash },
+      { name, variants, maxInvestigations, threshold, budgetUsd, seedCash, triageFrom: arg("triage-from", "") || undefined },
+    );
+    return;
+  }
+
+  // Fail fast on an unknown variant, before any AWS call.
+  variants.forEach((v) => getStrategy(v));
+  const end = new Date(Date.now() - endDaysAgo * DAY_MS);
+  const start = new Date(end.getTime() - days * DAY_MS);
+
+  // ---- --from-tape: the items the workers recorded on the quote tape at ingest (tape.ts
+  // listEventItems). No rule, no queue and no purge, so it can run beside an archive bench.
+  // It holds what a worker triaged; items dropped before triage (stale, duplicate) are absent.
+  if (has("from-tape")) {
+    const all = await listEventItems(start.getTime(), end.getTime());
+    const tapeItems = all.slice(0, maxEvents);
+    console.log(`[replay] tape: ${all.length} events in the window, using the first ${tapeItems.length}`);
+    await runBench(
+      { items: tapeItems, input: "tape", start, end, corpusFile: null, corpusHash: null, header: null },
+      { name, variants, maxInvestigations, threshold, budgetUsd, seedCash, triageFrom: arg("triage-from", "") || undefined },
     );
     return;
   }
 
   // ---- default: archive -> bench (the original front door).
-  // Fail fast on an unknown variant, before any AWS call.
-  variants.forEach((v) => getStrategy(v));
-  const end = new Date(Date.now() - endDaysAgo * DAY_MS);
-  const start = new Date(end.getTime() - days * DAY_MS);
   const items = await drainArchive(name, start, end, maxEvents);
   await runBench(
     { items, input: "archive", start, end, corpusFile: null, corpusHash: null, header: null },
-    { name, variants, maxInvestigations, threshold, budgetUsd, seedCash },
+    { name, variants, maxInvestigations, threshold, budgetUsd, seedCash, triageFrom: arg("triage-from", "") || undefined },
   );
 }
 

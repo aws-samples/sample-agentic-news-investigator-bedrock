@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT-0
 import { config } from "../config.js";
+import { universeCheck } from "../universe.js";
 import { HORIZONS } from "../score.js";
 import { SimBook, type SimOutcome } from "./book.js";
 import { fillPrice } from "../exec.js";
@@ -35,6 +36,9 @@ export interface BenchEvent {
   /** Triage event type and held-symbol flag, for variants that apply their own admission rule. */
   eventType?: string;
   touchesPositions?: boolean;
+  /** Triage's regions and rationale, for V2_TRIAGE_HANDOFF. */
+  regions?: string[];
+  rationale?: string;
 }
 
 export interface BenchRow {
@@ -82,6 +86,18 @@ export interface RunDeps {
   /** Audit sink; the caller decides the pk prefix (replay.ts uses BENCH#). */
   audit?: (id: string, stage: string, payload: unknown) => Promise<void>;
   addSpend?: (usd: number) => Promise<void>;
+  /**
+   * What a prediction contract paid per contract if it had resolved by the moment, else null
+   * (quotes/prediction-settlement.ts). Absent = positions are never settled (the old behaviour).
+   */
+  settlementAsOf?: (symbol: string, asOfMs: number) => Promise<number | null>;
+  /** The arm's scored record as of an instant (track-record-io.ts), for strategies that show it. */
+  trackRecordAsOf?: (asOfMs: number) => Promise<string | null>;
+  /**
+   * Date-scoped search (bench/archive-search.ts): the desk's own archived news strictly before
+   * `asOfMs`. Absent = search off, as the bench has always run.
+   */
+  search?: (query: string, asOfMs: number, excludeId?: string) => Promise<string>;
   nowMs?: number;
   log?: (line: string) => void;
 }
@@ -94,6 +110,8 @@ export interface RunOptions {
   budgetUsd: number;
   /** The bench window's end; the book is marked at min(windowEnd, now). */
   windowEndMs: number;
+  /** Orders price this long after the event (default config.benchFillDelaySecs). */
+  fillDelayMs?: number;
 }
 
 /**
@@ -165,6 +183,7 @@ export async function firstFillableMs(
     const r = await deps.resolveAsOf(d.symbol!, d.kind ?? "auto", t).catch(() => null);
     if (!r || !r.ok) continue;
     if (r.meta.ageSecs > fillBound(r.meta)) continue;
+    if (r.meta.sessionClosed) continue; // after the bell the close print is fresh but not a market
     if (d.limit_price !== undefined) {
       const calc = fillPrice(r.quote, d.action);
       if (!calc) continue;
@@ -196,6 +215,8 @@ export interface VariantRun {
     return_on_seed: number;
     realized_pnl: number;
     fills: number;
+    /** Positions paid out at resolution during the run (deps.settlementAsOf). */
+    settlements?: Array<{ symbol: string; qty: number; avg_cost: number; payout: number; realized_pnl: number; at: string }>;
     open_positions: Array<{ symbol: string; kind: string; qty: number; avg_cost: number; mark: number }>;
   };
   stopped_reason?: "max" | "budget" | null;
@@ -213,8 +234,17 @@ const LATEST_RATIONALE_MAX = 600;
 const HISTORY_RATIONALE_MAX = 200;
 const HISTORY_MAX = 8;
 
-function eventMs(ev: BenchEvent): number {
-  return Date.parse(ev.item.published_at);
+/**
+ * When the event is replayed. Live, a worker cannot act before it has the item, and for v6 that
+ * was a median 26 min after publication — so the bench clock is the later of `published_at` and
+ * `ingested_at` unless config.benchEventClock is "published" (the pre-2026-11-23 behaviour, which
+ * let a release headline trade at the pre-release quote).
+ */
+export function eventMs(ev: BenchEvent, clock: "ingested" | "published" = config.benchEventClock): number {
+  const published = Date.parse(ev.item.published_at);
+  if (clock === "published") return published;
+  const ingested = Date.parse(ev.item.ingested_at ?? "");
+  return Number.isFinite(ingested) && ingested > published ? ingested : published;
 }
 
 /**
@@ -373,7 +403,7 @@ export async function runVariant(
       book.setClock(p.fillAtMs);
       const r = await deps.resolveAsOf(p.d.symbol!, p.d.kind ?? "auto", p.fillAtMs);
       const o = r.ok
-        ? book.apply(p.d, r.quote, p.actionId, { maxQuoteAgeSecs: fillBound(r.meta) })
+        ? book.apply(p.d, r.quote, p.actionId, { maxQuoteAgeSecs: fillBound(r.meta), sessionClosed: r.meta.sessionClosed })
         : ({ status: "dropped", reason: "unresolvable", detail: r.reason } as const);
       if (p.isPrimary) {
         if (o.status === "filled") {
@@ -404,6 +434,21 @@ export async function runVariant(
       }
     }
   }
+
+  // Pay out every held contract that had resolved by the book's clock (deps.settlementAsOf).
+  async function settleResolved(uptoMs: number): Promise<void> {
+    if (!deps.settlementAsOf) return;
+    for (const p of book.positions) {
+      if (p.kind !== "prediction") continue;
+      const payout = await deps.settlementAsOf(p.symbol, uptoMs).catch(() => null);
+      if (payout === null) continue;
+      // A resolved market takes no more orders.
+      for (let j = pending.length - 1; j >= 0; j--) if (pending[j].d.symbol === p.symbol) pending.splice(j, 1);
+      const s = book.settle(p.symbol, payout);
+      if (s) log(`[bench:${strategy.name}]   settled ${p.symbol} ${s.qty} @ ${payout} (realized ${s.realizedPnl.toFixed(2)})`);
+    }
+  }
+  const fillDelayMs = opts.fillDelayMs ?? config.benchFillDelaySecs * 1000;
 
   let investigations = 0;
   let errored = 0;
@@ -449,17 +494,24 @@ export async function runVariant(
 
     await settlePending(atMs);
     book.setClock(atMs);
+    await settleResolved(atMs);
     await markBook(book, atMs, deps);
     const bookContext = book.renderContext(watchlistFrom(adjudications, atMs));
+    // As of the event: only scores whose horizon had matured by then (track-record.ts).
+    const trackRecord = strategy.wantsTrackRecord && deps.trackRecordAsOf ? await deps.trackRecordAsOf(atMs) : null;
 
     const res = await strategy.decide({
       item: ev.item,
       hypotheses: ev.hypotheses,
       bookContext,
-      nowIso: ev.item.published_at,
+      trackRecord,
+      nowIso: new Date(atMs).toISOString(),
       bench: true,
       transcriptId: `bench/${opts.benchName}/${strategy.name}/${ev.item.id}`,
       toolOptions: { asOfMs: atMs, book: view },
+      ...(deps.search ? { search: (q: string) => deps.search!(q, atMs, ev.item.id) } : {}),
+      // Always offered; a strategy uses it only with triageHandoff (or V2_TRIAGE_HANDOFF).
+      triage: { materiality: ev.materiality, event_type: ev.eventType ?? "other", regions: ev.regions ?? [], touches_positions: ev.touchesPositions ?? false, rationale: ev.rationale ?? "" },
     });
     spent += res.costUsd;
     row.cost_usd = res.costUsd;
@@ -511,27 +563,41 @@ export async function runVariant(
         outcomes.push({ action_id: actionId, action: "hold", watch_symbol: d.watch_symbol ?? null });
         continue;
       }
-      const r = await deps.resolveAsOf(d.symbol!, d.kind ?? "auto", atMs);
+      // Orders price after the investigation, not at the quote it was shown (config.benchFillDelaySecs).
+      const execMs = Math.min(atMs + fillDelayMs, Math.max(atMs, nowMs));
+      const r = await deps.resolveAsOf(d.symbol!, d.kind ?? "auto", execMs);
+      book.setClock(execMs);
       let outcome: unknown;
       if (!r.ok) {
         outcome = { status: "dropped", reason: "unresolvable", detail: r.reason };
         if (d === primary) primaryOutcome = { fill: null, dropped: "unresolvable" };
       } else {
         const order = d as TradeDecision & { action: "buy" | "sell" };
+        // v5's universe rule (universe.ts), as the live pipeline applies it.
+        if (config.universe !== "all") {
+          const snap = book.snapshot();
+          const held = snap.positions.map((p) => ({ symbol: p.symbol, qty: p.qty, mark: p.last_seen_price ?? p.avg_cost }));
+          const gate = universeCheck({ universe: config.universe, symbol: order.symbol!, side: order.action, notionalUsd: order.notional_usd ?? 0, held, equityUsd: book.equity(), futuresMaxPct: config.futuresMaxPct });
+          if (!gate.ok) {
+            outcomes.push({ action_id: actionId, action: order.action, symbol: order.symbol, outcome: { status: "dropped", reason: gate.reason } });
+            if (d === primary) primaryOutcome = { fill: null, dropped: "universe" };
+            continue;
+          }
+        }
         // A fresh decision on a symbol supersedes any order parked for it (live: cancelPending).
         for (let j = pending.length - 1; j >= 0; j--) if (pending[j].d.symbol === order.symbol) pending.splice(j, 1);
         let o: SimOutcome | { status: "parked"; reason: string; fill_at: string } = book.apply(
           order,
           r.quote,
           actionId,
-          { maxQuoteAgeSecs: fillBound(r.meta) },
+          { maxQuoteAgeSecs: fillBound(r.meta), sessionClosed: r.meta.sessionClosed },
         );
         if (o.status === "dropped" && PARKABLE.has(o.reason)) {
           // Venue closed at event time (an 8-K at 01:00 UTC) or limit not met: live,
           // the order parks and retries until expiry. Step forward to the first
           // fillable moment; it fills when the book's clock reaches it.
           const untilMs = Math.min(atMs + config.pendingExpiryHours * 3_600_000, nowMs);
-          const fillAtMs = await firstFillableMs(order, atMs, untilMs, deps);
+          const fillAtMs = await firstFillableMs(order, execMs, untilMs, deps);
           if (fillAtMs !== null) {
             pending.push({ d: order, actionId, row, isPrimary: d === primary, fillAtMs, expiresMs: untilMs });
             o = { status: "parked", reason: o.reason, fill_at: new Date(fillAtMs).toISOString() };
@@ -548,7 +614,7 @@ export async function runVariant(
           const rest = sliceRemainder(order, o.fill.notionalUsd, afterFill(o));
           if (rest) {
             const expiresMs = Math.min(atMs + config.pendingExpiryHours * 3_600_000, nowMs);
-            await parkSlice({ d: rest, actionId, row, isPrimary: d === primary, expiresMs }, atMs);
+            await parkSlice({ d: rest, actionId, row, isPrimary: d === primary, expiresMs }, execMs);
           }
         }
         outcome = o;
@@ -578,8 +644,9 @@ export async function runVariant(
     if (row.symbol) {
       const kind = primary.kind ?? primary.watch_kind ?? "auto";
       const [r1, r7] = await Promise.all([
-        deps.historicalReturn(row.symbol, kind, primary.action, atMs, HORIZONS["1d"]).catch(() => null),
-        deps.historicalReturn(row.symbol, kind, primary.action, atMs, HORIZONS["7d"]).catch(() => null),
+        // Entry at the moment an order would have priced, like the fill above.
+        deps.historicalReturn(row.symbol, kind, primary.action, Math.min(atMs + fillDelayMs, Math.max(atMs, nowMs)), HORIZONS["1d"]).catch(() => null),
+        deps.historicalReturn(row.symbol, kind, primary.action, Math.min(atMs + fillDelayMs, Math.max(atMs, nowMs)), HORIZONS["7d"]).catch(() => null),
       ]);
       row.ret_1d = r1?.ret ?? null;
       row.ret_7d = r7?.ret ?? null;
@@ -621,6 +688,7 @@ export async function runVariant(
   const endMs = Math.min(opts.windowEndMs, nowMs);
   await settlePending(Math.max(endMs, book.nowMs));
   book.setClock(Math.max(endMs, book.nowMs));
+  await settleResolved(book.nowMs);
   await markBook(book, book.nowMs, deps);
   const finalEquity = book.equity();
 
@@ -640,6 +708,9 @@ export async function runVariant(
       return_on_seed: opts.seedCash > 0 ? finalEquity / opts.seedCash - 1 : 0,
       realized_pnl: book.realizedPnl,
       fills: book.fills.length,
+      ...(deps.settlementAsOf
+        ? { settlements: book.settlements.map((s) => ({ symbol: s.symbol, qty: s.qty, avg_cost: s.avgCost, payout: s.payout, realized_pnl: s.realizedPnl, at: new Date(s.atMs).toISOString() })) }
+        : {}),
       open_positions: book.positions.map((p) => ({
         symbol: p.symbol,
         kind: p.kind,

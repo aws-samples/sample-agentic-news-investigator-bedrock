@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT-0
+import type { TriageRead } from "./prompts.js";
 import { config } from "./config.js";
 import { investigatorSystem } from "./prompts.js";
 import type { NewsItem } from "./types.js";
 import type { InvestigationResult, InvestigateOptions } from "./investigate.js";
 import type { FinToolOptions } from "./tools.js";
 import { guardrailRef, type GuardrailRef } from "./guardrail.js";
+import { parseStrandsVariant, strandsRates, effortFields } from "./strands-data.js";
+import { parseOneshotVariant } from "./oneshot-data.js";
 
 /**
  * The decision-layer seam: everything between "a triaged news item plus a book"
@@ -35,6 +38,13 @@ export interface StrategyInput {
    * a strategy that can never search would be bench-only.
    */
   search?: ((query: string) => Promise<string>) | null;
+  /** Triage's whole verdict (V2_TRIAGE_HANDOFF), passed to investigate's user message. */
+  triage?: TriageRead;
+  /**
+   * Bench: the desk's scored record as of the event (track-record.ts), appended to the book
+   * context by a strategy that wants it. Live, pipeline.ts buildBookContext already includes it.
+   */
+  trackRecord?: string | null;
 }
 
 export interface StrategyResult extends InvestigationResult {
@@ -47,6 +57,8 @@ export interface Strategy {
   /** Free-text description of what differs, printed in bench summaries. */
   description: string;
   decide(input: StrategyInput): Promise<StrategyResult>;
+  /** Bench: this strategy shows the agent its scored record, so the runner should supply one. */
+  wantsTrackRecord?: boolean;
   /**
    * Optional admission rule the bench applies before `decide`: which of the
    * triaged events this variant would have investigated at all. Live, the
@@ -78,12 +90,18 @@ export interface AgentSdkStrategyOptions {
   systemPrompt?: string;
   maxTurns?: number;
   effort?: string;
+  /** Bedrock model id for this variant's investigations (undefined = config.masterModel). */
+  model?: string;
   /** Rewrites the rendered book context before the agent sees it (e.g. strip the mandate block). */
   transformBookContext?: (ctx: string | undefined) => string | undefined;
   /** Bedrock guardrail for this variant's investigations (undefined = whatever config says). */
   guardrail?: GuardrailRef | null;
   /** Test seam: defaults to the real investigate(), loaded lazily. */
   investigateFn?: InvestigateFn;
+  /** Show the agent triage's whole read (V2_TRIAGE_HANDOFF); default: the config flag. */
+  triageHandoff?: boolean;
+  /** Append the desk's scored record to the book context (V2_TRACK_RECORD); default: the config flag. */
+  trackRecord?: boolean;
 }
 
 function defined<T extends object>(o: T): Partial<T> {
@@ -93,17 +111,22 @@ function defined<T extends object>(o: T): Partial<T> {
 /** The live investigator as a Strategy: exactly what investigate() does today. */
 export function agentSdkStrategy(opts: AgentSdkStrategyOptions = {}): Strategy {
   const name = opts.name ?? "live";
+  const wantsTrackRecord = opts.trackRecord ?? config.trackRecord;
   return {
     name,
+    wantsTrackRecord,
     description:
       opts.description ??
       "the live investigator: investigatorSystem() prompt, config.maxTurns, config.effort, mandate in the book context",
     async decide(input: StrategyInput): Promise<StrategyResult> {
       const investigateFn: InvestigateFn =
         opts.investigateFn ?? (await import("./investigate.js")).investigate;
-      const bookContext = opts.transformBookContext
+      const transformed = opts.transformBookContext
         ? opts.transformBookContext(input.bookContext)
         : input.bookContext;
+      // The bench supplies the record as of the event; live it is already in the context.
+      const bookContext =
+        wantsTrackRecord && input.trackRecord ? [transformed, input.trackRecord].filter(Boolean).join("\n") : transformed;
       const inv = await investigateFn(
         input.item,
         input.hypotheses,
@@ -116,7 +139,9 @@ export function agentSdkStrategy(opts: AgentSdkStrategyOptions = {}): Strategy {
           systemPrompt: opts.systemPrompt,
           maxTurns: opts.maxTurns,
           effort: opts.effort,
+          model: opts.model,
           guardrail: opts.guardrail,
+          triage: (opts.triageHandoff ?? config.triageHandoff) ? input.triage : undefined,
           toolOptions: input.toolOptions as Partial<FinToolOptions> | undefined,
         }),
       );
@@ -215,7 +240,7 @@ function noMandateStrategy(): Strategy {
       "pre-mandate wording (lone hold is first-class, restraint gets credit, choose notional yourself) " +
       "AND the renderMandate() block stripped from the book context. Same tools, turns and effort.",
     systemPrompt: stripMandateFromPrompt(
-      investigatorSystem({ dryRun: config.dryRun, worldModel: config.worldModel }),
+      investigatorSystem({ dryRun: config.dryRun, worldModel: config.worldModel, universe: config.universe, futuresMaxPct: config.futuresMaxPct, fastDesk: config.fastDesk }),
     ),
     transformBookContext: stripMandateFromBookContext,
   });
@@ -233,6 +258,22 @@ export const VARIANTS: Record<string, () => Strategy> = {
       description: "live investigator; events admitted by the yield table as of the window start (V2_YIELD_TRIAGE)",
     }),
   "no-mandate": noMandateStrategy,
+  // V2_TRACK_RECORD on the bench: the live investigator plus the desk's own scored record
+  // (hit rates, calibration, hold counterfactuals) as of each event.
+  "track-record": () =>
+    agentSdkStrategy({
+      name: "track-record",
+      description: "live investigator + the desk's scored record in the book context (V2_TRACK_RECORD)",
+      trackRecord: true,
+    }),
+  // V2_TRIAGE_HANDOFF on the bench: same triaged events as `live`, but the agent also sees
+  // triage's materiality, event type, regions, touches_positions and rationale.
+  "triage-handoff": () =>
+    agentSdkStrategy({
+      name: "triage-handoff",
+      description: "live investigator + triage's whole read in the user message (V2_TRIAGE_HANDOFF)",
+      triageHandoff: true,
+    }),
   // Threat model M02 control: the live prompt WITHOUT contentIsDataSection(),
   // i.e. the prompt before 2026-10-01, when only web_search results were data.
   "no-content-rule": () =>
@@ -256,6 +297,21 @@ export const VARIANTS: Record<string, () => Strategy> = {
       maxTurns: 6,
     }),
   guardrail: () => guardrailStrategy(),
+  // Model comparison on identical inputs: the live investigator, one master
+  // model each. Triage is shared by every variant of a run, so both see the same
+  // events; set V2_EFFORT for the run so both investigate at the same depth.
+  fable: () =>
+    agentSdkStrategy({
+      name: "fable",
+      description: "live investigator on Claude Fable 5.1 (us.anthropic.claude-fable-5-1)",
+      model: "us.anthropic.claude-fable-5-1",
+    }),
+  opus: () =>
+    agentSdkStrategy({
+      name: "opus",
+      description: "live investigator on Claude Opus 5.5 (us.anthropic.claude-opus-5-5)",
+      model: "us.anthropic.claude-opus-5-5",
+    }),
 };
 
 /**
@@ -284,10 +340,85 @@ export function guardrailStrategy(env: NodeJS.ProcessEnv = process.env): Strateg
   });
 }
 
+/**
+ * BENCH ONLY: `strands:<modelId>[@effort][~tag]` — the live prompt, book context
+ * and tools on any Bedrock model through Strands Agents (strands-investigate.ts).
+ * `strands:us.anthropic.claude-opus-5-5` is the harness control: same model as
+ * `live`, different loop. A `~tag` runs the same model again as its own variant,
+ * which is the self-agreement baseline every cross-model comparison needs.
+ */
+export function strandsStrategy(name: string): Strategy {
+  const spec = parseStrandsVariant(name);
+  if (!spec) throw new Error(`not a strands variant: "${name}"`);
+  // Fail before any spend: an unpriced model has no budget stop, an unverified effort field would be ignored.
+  strandsRates(spec.modelId);
+  effortFields(spec.modelId, spec.effort);
+  return {
+    name,
+    description:
+      `live prompt, book context and tools on ${spec.modelId} through Strands Agents` +
+      (spec.effort ? `, effort ${spec.effort}` : "") +
+      " (bench only; a different agent loop from the Agent SDK investigator)",
+    async decide(input: StrategyInput): Promise<StrategyResult> {
+      const { investigateStrands } = await import("./strands-investigate.js");
+      const inv = await investigateStrands(
+        input.item,
+        input.hypotheses,
+        input.search ?? null,
+        input.transcriptId ?? input.item.id,
+        input.bookContext,
+        {
+          modelId: spec.modelId,
+          ...defined({
+            nowIso: input.nowIso,
+            bench: input.bench,
+            effort: spec.effort,
+            triage: config.triageHandoff ? input.triage : undefined,
+            toolOptions: input.toolOptions as Partial<FinToolOptions> | undefined,
+          }),
+        },
+      );
+      return { ...inv, variant: name };
+    },
+  };
+}
+
+/**
+ * BENCH ONLY: `oneshot:<modelId>[~tag]` — no agent and no research. The article and the open
+ * contracts matching it go to the model once for a probability per contract; code sizes the
+ * trade (oneshot.ts, oneshot-data.ts). The control for "does the investigation earn its cost".
+ * Prediction desks only: it knows no other instrument.
+ */
+export function oneshotStrategy(name: string): Strategy {
+  const spec = parseOneshotVariant(name);
+  if (!spec) throw new Error(`not a oneshot variant: "${name}"`);
+  strandsRates(spec.modelId); // unpriced model: fail before any spend
+  if (config.universe !== "prediction") throw new Error(`variant "${name}" needs V2_UNIVERSE=prediction: one-shot only prices prediction contracts`);
+  return {
+    name,
+    description:
+      `no agent: article + matching open contracts → ${spec.modelId} once for P(YES) per contract; ` +
+      "code takes the largest edge of 5+ points at quarter-Kelly (bench only)",
+    async decide(input: StrategyInput): Promise<StrategyResult> {
+      const { oneshotDecide } = await import("./oneshot.js");
+      const tool = (input.toolOptions ?? {}) as Partial<FinToolOptions>;
+      const inv = await oneshotDecide(input.item, spec.modelId, {
+        asOfMs: tool.asOfMs ?? Date.parse(input.nowIso ?? input.item.published_at),
+        book: tool.book,
+        transcriptId: input.transcriptId ?? input.item.id,
+        bench: input.bench,
+      });
+      return { ...inv, variant: name };
+    },
+  };
+}
+
 export function getStrategy(name: string): Strategy {
+  if (parseStrandsVariant(name)) return strandsStrategy(name);
+  if (parseOneshotVariant(name)) return oneshotStrategy(name);
   if (!Object.prototype.hasOwnProperty.call(VARIANTS, name)) {
     throw new Error(
-      `unknown strategy "${name}"; known variants: ${Object.keys(VARIANTS).join(", ")}`,
+      `unknown strategy "${name}"; known variants: ${Object.keys(VARIANTS).join(", ")}, strands:<bedrock model id>[@effort][~tag], oneshot:<bedrock model id>[~tag]`,
     );
   }
   return VARIANTS[name]();

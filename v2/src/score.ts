@@ -161,7 +161,8 @@ export async function scorePass(
     // Fill a missing baseline price; give up (all-null) if we can't within 1h.
     if (item.price0 === null || item.price0 === undefined) {
       const res = await resolveFn(item.symbol, item.kind);
-      if (res.ok && res.meta.ageSecs <= MAX_SCORE_QUOTE_AGE_SECS) {
+      // A close print is not an entry price for a decision made after the bell (session.ts).
+      if (res.ok && res.meta.ageSecs <= MAX_SCORE_QUOTE_AGE_SECS && !res.meta.sessionClosed) {
         item.price0 = entryPrice(res.quote, item.action);
         item.price0_at = new Date(nowMs).toISOString();
         dirty = true;

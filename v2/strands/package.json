@@ -1,0 +1,13 @@
+{
+  "name": "fin-v2-strands-harness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Bench-only Strands Agents harness for fin v2: the same investigation on any Bedrock model. Its own package so the live workers' dependency tree (v2/package-lock.json) never moves.",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@strands-agents/sdk": "1.26.0"
+  }
+}

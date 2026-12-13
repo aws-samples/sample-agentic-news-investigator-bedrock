@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT-0
 import { describe, it, expect } from "vitest";
-import { runVariant, watchlistFrom, simBookView, pushThesis, type BenchEvent, type RunDeps, type BookView } from "../src/bench/run.js";
+import { eventMs, runVariant, watchlistFrom, simBookView, pushThesis, type BenchEvent, type RunDeps, type BookView } from "../src/bench/run.js";
 import { SimBook } from "../src/bench/book.js";
 import type { Strategy, StrategyInput, StrategyResult } from "../src/strategy.js";
 import type { InstrumentKind, NewsItem, Resolution, TradeDecision } from "../src/types.js";
@@ -168,7 +168,8 @@ const holdWatch = (watch_symbol: string): TradeDecision => ({
   watch_kind: "equity",
 });
 
-const OPTS = { benchName: "bench-test", seedCash: 100_000, maxInvestigations: 20, budgetUsd: 10, windowEndMs: WINDOW_END };
+// fillDelayMs 0: these tests pin exact fill instants; the delay has its own tests ("bench realism").
+const OPTS = { benchName: "bench-test", seedCash: 100_000, maxInvestigations: 20, budgetUsd: 10, windowEndMs: WINDOW_END, fillDelayMs: 0 };
 
 // ---------------------------------------------------------------------------
 
@@ -421,7 +422,7 @@ function scriptedCtx(byId: Record<string, TradeDecision[]>, name = "scripted"): 
 }
 
 const buyNite: TradeDecision = { action: "buy", symbol: "NITE", kind: "equity", notional_usd: 1000, confidence: 0.7, rationale: "r", evidence: [] };
-const runOpts = { benchName: "t", seedCash: 100_000, maxInvestigations: 10, budgetUsd: 10, windowEndMs: WINDOW_END };
+const runOpts = { benchName: "t", seedCash: 100_000, maxInvestigations: 10, budgetUsd: 10, windowEndMs: WINDOW_END, fillDelayMs: 0 };
 
 describe("runVariant parking", () => {
   it("parks a stale-at-event order and fills it at the first fillable moment, before the next event", async () => {
@@ -438,6 +439,27 @@ describe("runVariant parking", () => {
     expect(run.parked).toBe(0);
     // The second event was decided with NITE already in the book.
     expect(strat.contexts[1]).toContain("NITE");
+  });
+
+  it("parks an equity order placed after the bell, though the close print is fresh, and fills it at the open price", async () => {
+    // The 2026-11-11 finding: results land at 16:05, the 16:00 close is 5 minutes old and passed as live.
+    const openAt = T(D1) + 2 * 3_600_000;
+    const prices: Table = { NITE: [{ tMs: T(D1) - 5 * 60_000, bid: 9, ask: 9.1 }, { tMs: openAt, bid: 12, ask: 12.1 }] };
+    const base = fakeDeps(prices);
+    const deps: RunDeps = {
+      ...base,
+      resolveAsOf: async (s, k, ms) => {
+        const r = await base.resolveAsOf(s, k, ms);
+        return r.ok && ms < openAt ? { ...r, meta: { ...r.meta, sessionClosed: true } } : r;
+      },
+    };
+    const run = await runVariant(scriptedCtx({ e1: [buyNite] }), [ev("e1", D1), ev("e2", D2)], runOpts, deps);
+    const r1 = run.rows.find((r) => r.news_id === "e1")!;
+    expect(r1.parked_until).toBe(new Date(openAt).toISOString());
+    expect(r1.fill).toMatchObject({ side: "buy", fillPrice: 12.1 });
+    // Without the session flag the same order fills at the stale close.
+    const leaky = await runVariant(scriptedCtx({ e1: [buyNite] }), [ev("e1", D1), ev("e2", D2)], runOpts, base);
+    expect(leaky.rows.find((r) => r.news_id === "e1")!.fill).toMatchObject({ fillPrice: 9.1 });
   });
 
   it("expires an order with no fillable quote within the pending window", async () => {
@@ -528,5 +550,73 @@ describe("runVariant working exits", () => {
     expect(run.book.open_positions).toEqual([]);
     expect(run.book.fills).toBe(3);
     expect(run.parked).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Bench realism (2026-11-23): when the event is replayed, when orders price, and payouts.
+// ---------------------------------------------------------------------------
+
+describe("bench realism", () => {
+  const REL = "2026-08-24T13:30:00.000Z"; // a data release
+  const prices = (): Table => ({
+    // The market reprices within the minute of the release.
+    "cpi-above:YES": [
+      { tMs: T(REL) - 60_000, bid: 0.12, ask: 0.13 },
+      { tMs: T(REL) + 30_000, bid: 0.98, ask: 0.99 },
+    ],
+  });
+  const buyCpi: TradeDecision = { action: "buy", symbol: "cpi-above:YES", kind: "prediction", notional_usd: 990, confidence: 0.9, rationale: "the print is out", evidence: [] };
+  const base = { benchName: "t", seedCash: 100_000, maxInvestigations: 10, budgetUsd: 10, windowEndMs: WINDOW_END };
+
+  it("eventMs: the later of publication and ingest, or publication alone on the old clock", () => {
+    const e = ev("a", REL);
+    expect(eventMs(e)).toBe(T(REL));
+    e.item.ingested_at = "2026-08-24T13:56:00.000Z";
+    expect(eventMs(e, "ingested")).toBe(T("2026-08-24T13:56:00.000Z"));
+    expect(eventMs(e, "published")).toBe(T(REL));
+    e.item.ingested_at = "2026-08-24T13:00:00.000Z"; // never before publication
+    expect(eventMs(e, "ingested")).toBe(T(REL));
+  });
+
+  it("an order prices after the fill delay, not at the quote from before the release", async () => {
+    const strat = scripted("s", { a: { decisions: [buyCpi] } });
+    const delayed = await runVariant(strat, [ev("a", REL)], { ...base, fillDelayMs: 90_000 }, fakeDeps(prices()));
+    expect(delayed.rows[0].fill?.fillPrice).toBe(0.99);
+    const instant = await runVariant(scripted("s", { a: { decisions: [buyCpi] } }), [ev("a", REL)], { ...base, fillDelayMs: 0 }, fakeDeps(prices()));
+    expect(instant.rows[0].fill?.fillPrice).toBe(0.13); // the flaw: the answer bought at the old price
+  });
+
+  it("replays an item when the worker had it, and tells the agent that time", async () => {
+    const e = ev("a", REL);
+    e.item.ingested_at = "2026-08-24T13:56:00.000Z";
+    const strat = scripted("s", { a: { decisions: [buyCpi] } });
+    const run = await runVariant(strat, [e], { ...base, fillDelayMs: 0 }, fakeDeps(prices()));
+    expect(strat.seen[0].nowIso).toBe("2026-08-24T13:56:00.000Z");
+    expect(strat.seen[0].toolOptions?.asOfMs).toBe(T("2026-08-24T13:56:00.000Z"));
+    // The last quote is 25 min old by then: stale, so the order parks rather than filling at 0.13.
+    expect(run.rows[0].fill?.fillPrice).not.toBe(0.13);
+  });
+
+  it("pays out a contract that resolved before the next event and before the close", async () => {
+    const table: Table = { "cpi-above:YES": [{ tMs: T(D1), bid: 0.49, ask: 0.5 }] };
+    const resolvedAt = T(D1) + 3_600_000;
+    const strat = scripted("s", { a: { decisions: [{ ...buyCpi, notional_usd: 1000 }] } });
+    const deps = fakeDeps(table, { settlementAsOf: async (sym, ms) => (sym === "cpi-above:YES" && ms >= resolvedAt ? 1 : null) });
+    const run = await runVariant(strat, [ev("a", D1), ev("b", D2)], { ...base, fillDelayMs: 0 }, deps);
+    expect(run.rows[0].fill).toMatchObject({ qty: 2000, fillPrice: 0.5 });
+    // By the second event the position is gone and the book shows cash.
+    expect(JSON.parse((strat.seen[1].bookContext ?? "").split("\n")[0]).positions).toEqual([]);
+    expect(run.book.settlements).toEqual([{ symbol: "cpi-above:YES", qty: 2000, avg_cost: 0.5, payout: 1, realized_pnl: 1000, at: D2 }]);
+    expect(run.book.open_positions).toEqual([]);
+    expect(run.book.realized_pnl).toBe(1000);
+    expect(run.book.final_equity).toBe(101_000);
+  });
+
+  it("without a settlement source a resolved position sits at its last mark, as before", async () => {
+    const table: Table = { "cpi-above:YES": [{ tMs: T(D1), bid: 0.49, ask: 0.5 }] };
+    const run = await runVariant(scripted("s", { a: { decisions: [{ ...buyCpi, notional_usd: 1000 }] } }), [ev("a", D1)], { ...base, fillDelayMs: 0 }, fakeDeps(table));
+    expect(run.book.settlements).toBeUndefined();
+    expect(run.book.open_positions).toHaveLength(1);
   });
 });

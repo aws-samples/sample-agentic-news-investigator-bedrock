@@ -20,6 +20,8 @@ export interface Quote {
   liquidityUsd?: number;
   /** Set when a prediction market has resolved: price is the payout (1 or 0). */
   resolved?: boolean;
+  /** The venue's current regular session (exchange-listed equities/ETFs from Yahoo); see session.ts. */
+  session?: { startMs: number; endMs: number };
 }
 
 export interface ResolvedInstrument {
@@ -44,6 +46,12 @@ export interface ResolvedInstrument {
      * staleness bound to it (granularity, not a closed venue).
      */
     barSpanSecs?: number;
+    /**
+     * The venue is outside its regular session (session.ts): the price is the
+     * last close, not a market. Execution parks the order to the open however
+     * young the print is — a 16:00 close is not a 16:10 price.
+     */
+    sessionClosed?: boolean;
   };
 }
 
@@ -100,6 +108,12 @@ export interface TradeDecision {
    * closed or the limit isn't met, the order parks and is retried until expiry.
    */
   limit_price?: number;
+  /** v6: the agent's own probability that the side bought wins (sizing by edge; Brier vs the price paid). */
+  fair_probability?: number;
+  /** v6: exit plan — take profit at this price, cut at this price, re-decide by this time (ISO). */
+  exit_target?: number;
+  exit_stop?: number;
+  exit_by?: string;
   /**
    * Internal, never set by the agent: the order may only shrink an existing
    * position (a sell caps at the long held, a buy at the short outstanding) and

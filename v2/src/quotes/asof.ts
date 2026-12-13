@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT-0
 import type { InstrumentKind, Quote, Resolution } from "../types.js";
+import { predictionAsOf, predictionHistoryEnabled } from "./prediction-history.js";
+import { benchPolymarketVenue, listedOnPolymarketUs } from "./polymarket-us.js";
 import { inferKind, isLiquidFxPair } from "./resolver.js";
 import { splitSide } from "./prediction.js";
 import { intervalForAge, yahooBars, type Bar } from "./yahoo.js";
 import { entryPrice, exitPrice, signedReturn } from "../score.js";
+import { usEquityClosedAt } from "../session.js";
 
 /**
  * As-of-event resolution for the replay bench. `resolve()` in resolver.ts is
@@ -51,6 +54,7 @@ export interface TapeQuoteLike {
   indicativeOnly: boolean;
   captured_at: string;
   note?: string;
+  sessionClosed?: boolean;
 }
 
 export interface AsOfDeps {
@@ -128,6 +132,9 @@ function fromTape(row: TapeQuoteLike, asOfMs: number): Resolution {
       ageSecs: ageSecs(asOfMs, row.asOfMs),
       indicativeOnly: row.indicativeOnly,
       note,
+      // The session is judged at the as-of moment, not at capture: a row captured
+      // at 15:59 is still the close when the event is at 16:10.
+      ...(usEquityClosedAt(row.symbol, row.kind, asOfMs) ? { sessionClosed: true } : {}),
     },
   };
 }
@@ -160,6 +167,8 @@ function fromBar(
       // Same rule as the live FX path: a reference rate is tradeable for a major, indicative otherwise.
       indicativeOnly: kind === "fx" && !isLiquidFxPair(symbol),
       barSpanSecs: span / 1000,
+      // Regular-session bars only: after the bell the last completed bar is the close (session.ts).
+      ...(usEquityClosedAt(symbol, kind, asOfMs) ? { sessionClosed: true } : {}),
       note:
         `historical ${interval} bar from Yahoo: close of the bar ${new Date(bar.tMs).toISOString()}–${new Date(closeMs).toISOString()}, ` +
         `the last one completed before ${new Date(asOfMs).toISOString()}. Not a live book — depth and spread unknown; ` +
@@ -228,6 +237,16 @@ export async function resolveAsOf(
   if (!Number.isFinite(asOfMs)) return { ok: false, reason: `${sym}: as-of moment is not a time` };
   if (asOfMs > nowMs) return { ok: false, reason: `${sym}: as-of moment ${iso} is in the future` };
 
+  // V2_BENCH_POLYMARKET=us: a Polymarket slug is priced on the US venue or not at all — the tape
+  // holds the international venue's quotes under what can be the same slug.
+  const split = k === "prediction" ? splitSide(sym) : null;
+  const venue = split && split.id !== split.id.toUpperCase() ? benchPolymarketVenue() : null;
+  // "all": only a slug the US venue lists is held to the US venue; the rest resolve as before.
+  if (split && (venue === "us" || (venue === "all" && (await listedOnPolymarketUs(split.id))))) {
+    const h = await predictionAsOf(sym, asOfMs).catch(() => null);
+    return h ?? { ok: false, reason: `${sym}: not listed, not open or not quoted on Polymarket US as of ${iso}` };
+  }
+
   let row: TapeQuoteLike | null = null;
   if (deps.tape) {
     try {
@@ -235,6 +254,12 @@ export async function resolveAsOf(
     } catch {
       row = null; // a tape outage is not a reason to invent a price; fall through to bars
     }
+  }
+  // Prediction contracts: a tape row more than 10 min old loses to the venue's own minute history
+  // when V2_BENCH_PREDICTION_HISTORY=1 (prediction-history.ts) — the v5 bench.
+  if (k === "prediction" && predictionHistoryEnabled() && (!row || asOfMs - row.asOfMs > 10 * 60_000)) {
+    const h = await predictionAsOf(sym, asOfMs).catch(() => null);
+    if (h) return h;
   }
   const first = intervalForAge(nowMs - asOfMs);
   if (row && asOfMs - row.asOfMs <= SPAN_MS[first]) return fromTape(row, asOfMs);

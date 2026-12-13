@@ -207,6 +207,16 @@ describe("SimBook cash and liquidity", () => {
   });
 });
 
+describe("SimBook session", () => {
+  it("refuses a fresh quote when the venue's regular session is closed", () => {
+    const b = new SimBook({ cash: 100_000, nowMs: T0 });
+    const o = b.apply(buy("X", 100), quote("X", { asOfMs: T0 - 5 * 60_000 }), "d1", { sessionClosed: true });
+    expect(droppedReason(o)).toBe("dropped_stale_quote");
+    expect((o as { detail?: string }).detail).toContain("regular session is closed");
+    filled(b.apply(buy("X", 100), quote("X", { asOfMs: T0 - 5 * 60_000 }), "d2", { sessionClosed: false }));
+  });
+});
+
 describe("SimBook clock", () => {
   it("measures quote staleness against the book clock, not wall time", () => {
     const b = new SimBook({ cash: 100_000, nowMs: T0 });

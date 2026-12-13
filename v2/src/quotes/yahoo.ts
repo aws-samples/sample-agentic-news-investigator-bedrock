@@ -10,6 +10,8 @@ export interface ChartMeta {
   price: number;
   asOfMs: number;
   instrumentType?: string;
+  /** Regular session of the current trading day, for exchange-listed equities and ETFs only. */
+  session?: { startMs: number; endMs: number };
 }
 
 /** Parse the chart-API meta block. Shape verified live 2026-08-30 (NZDUSD=X). */
@@ -18,10 +20,17 @@ export function parseChartMeta(body: unknown): ChartMeta | null {
   const price = meta?.regularMarketPrice;
   const time = meta?.regularMarketTime;
   if (typeof price !== "number" || typeof time !== "number") return null;
+  const reg = meta?.currentTradingPeriod?.regular;
+  const listed = meta?.instrumentType === "EQUITY" || meta?.instrumentType === "ETF";
+  const session =
+    listed && typeof reg?.start === "number" && typeof reg?.end === "number" && reg.end > reg.start
+      ? { startMs: reg.start * 1000, endMs: reg.end * 1000 }
+      : undefined;
   return {
     price,
     asOfMs: time * 1000,
     instrumentType: meta?.instrumentType,
+    ...(session ? { session } : {}),
   };
 }
 
@@ -108,7 +117,14 @@ export async function yahooEquityQuote(symbol: string): Promise<Quote | null> {
   const meta = await fetchChart(symbol);
   if (!meta) return null;
   const kind: InstrumentKind = "equity";
-  return { symbol, kind, price: meta.price, asOfMs: meta.asOfMs, source: "yahoo" };
+  return {
+    symbol,
+    kind,
+    price: meta.price,
+    asOfMs: meta.asOfMs,
+    source: "yahoo",
+    ...(meta.session ? { session: meta.session } : {}),
+  };
 }
 
 // ---- Historical bars (as-of-event resolution, quotes/asof.ts) ----

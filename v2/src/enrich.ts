@@ -113,7 +113,7 @@ export async function summarizeFiling(
   const resp = await client.messages.create(
     g.body({
       model: config.triageModel,
-      max_tokens: 450,
+      max_tokens: 450 + config.triageThinkingHeadroom,
       system: SUMMARIZE_SYSTEM,
       messages: [
         {
